@@ -6,23 +6,22 @@
 - уже проверенные ранее SHA256;
 - SHA256 ключевых системных приложений.
 
-Приватные IP отсекаются ещё в log_parser.py — сюда не доходят.
-
 Хранилище — один JSON-файл с атомарной записью и файловым локом.
-Публичный интерфейс LocalStore (get_*/upsert_*/is_*/replace_*) позволяет
-в будущем заменить реализацию на SQLite без изменения остальных модулей.
+GC по TTL: IP — 30 дней, SHA256 — 180 дней (настраивается).
 """
 
 from __future__ import annotations
 
+import bisect          # ← новое
 import ipaddress
 import json
 import logging
 import os
+import re            # ← новое (для system_hashes)
 import tempfile
 import threading
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone   # ← добавлен timedelta
 from pathlib import Path
 from typing import Callable, Iterable, Iterator
 
@@ -149,6 +148,37 @@ def file_lock(lock_path: Path) -> Iterator[None]:
         finally:
             f.close()
 
+# --- Быстрый индекс диапазонов (bisect) -----------------------------------
+
+def _build_ranges_index(
+    networks: Iterable,
+) -> tuple[list[tuple[int, int]], list[tuple[int, int]]]:
+    """
+    Преобразует список сетей в два отсортированных списка (v4, v6)
+    пар (start_int, end_int). После collapse_addresses диапазоны
+    не пересекаются — этого достаточно для bisect.
+    """
+    v4: list[tuple[int, int]] = []
+    v6: list[tuple[int, int]] = []
+    for net in networks:
+        start = int(net.network_address)
+        end = int(net.broadcast_address)
+        (v4 if net.version == 4 else v6).append((start, end))
+    v4.sort()
+    v6.sort()
+    return v4, v6
+
+
+def _in_ranges(addr_int: int, ranges: list[tuple[int, int]]) -> bool:
+    """O(log N) проверка попадания адреса в один из диапазонов."""
+    if not ranges:
+        return False
+    i = bisect.bisect_right(ranges, (addr_int, float('inf'))) - 1
+    if i < 0:
+        return False
+    _, end = ranges[i]
+    return addr_int <= end
+
 
 #  JSON-хранилище 
 
@@ -167,9 +197,9 @@ class LocalStore:
 
     Особенности:
     - все чтения — из памяти (O(1));
-    - все мутации — помечают _dirty и, если не в batch, сразу пишут;
+    - все изменения — помечают _dirty и, если не в batch, сразу пишут;
     - запись атомарная (tmp → fsync → os.replace) под файловым локом;
-    - batch() группирует N мутаций в одну запись на диск.
+    - batch() группирует N изменений в одну запись на диск.
 
     Оговорка: при одновременных записях из разных процессов,
     обновляющих *разные* ключи, второй писатель перезапишет первого
@@ -180,13 +210,26 @@ class LocalStore:
 
     SCHEMA_VERSION = 1
 
-    def __init__(self, path: str | Path) -> None:
+    SCHEMA_VERSION = 1
+
+    def __init__(
+        self,
+        path: str | Path,
+        ip_ttl_days: int = 30,
+        hash_ttl_days: int = 180,
+        gc_on_start: bool = True,
+    ) -> None:
         self.path = Path(path)
         self._lock_path = self.path.with_name(self.path.name + '.lock')
         self._thread_lock = threading.RLock()
         self._in_batch = False
         self._dirty = False
+        self._ip_ttl_days = ip_ttl_days
+        self._hash_ttl_days = hash_ttl_days
         self._data = self._load()
+        if gc_on_start:
+            self.gc()
+
 
     #  низкоуровневое 
 
@@ -243,7 +286,7 @@ class LocalStore:
     @contextmanager
     def batch(self) -> Iterator['LocalStore']:
         """
-        Группирует мутации: одна запись на диск в конце блока.
+        Группирует изменения: одна запись на диск в конце блока.
 
             with store.batch():
                 for r in results:
@@ -370,6 +413,56 @@ class LocalStore:
                 'added_at': _now_iso(),
             }
             self._mark_dirty()
+    
+    # Garbage Collector
+    
+    def gc(self) -> dict:
+        """
+        Удаляет записи старше TTL.
+
+        Возвращает {'removed_ips': int, 'removed_hashes': int}.
+        Сравнение по ISO-строкам корректно (UTC, фиксированная ширина).
+        """
+        now = datetime.now(timezone.utc)
+        ip_cutoff = (now - timedelta(days=self._ip_ttl_days)).isoformat()
+        hash_cutoff = (now - timedelta(days=self._hash_ttl_days)).isoformat()
+
+        removed_ips = removed_hashes = 0
+        with self._thread_lock:
+            for ip in list(self._data['checked_ips']):
+                last_seen = self._data['checked_ips'][ip].get('last_seen', '')
+                if last_seen < ip_cutoff:
+                    del self._data['checked_ips'][ip]
+                    removed_ips += 1
+            for sha in list(self._data['checked_hashes']):
+                last_seen = self._data['checked_hashes'][sha].get('last_seen', '')
+                if last_seen < hash_cutoff:
+                    del self._data['checked_hashes'][sha]
+                    removed_hashes += 1
+            if removed_ips or removed_hashes:
+                self._mark_dirty()
+
+        if removed_ips or removed_hashes:
+            log.info(
+                'GC: удалено IP=%d (TTL %d дн.), хэшей=%d (TTL %d дн.)',
+                removed_ips, self._ip_ttl_days,
+                removed_hashes, self._hash_ttl_days,
+            )
+        else:
+            log.debug('GC: удалять нечего')
+        return {'removed_ips': removed_ips, 'removed_hashes': removed_hashes}
+    
+        
+    #  system_hashes (дополнение) 
+
+    def clear_system_hashes(self) -> int:
+        """Полностью очищает таблицу системных хэшей. Возвращает, сколько удалено."""
+        with self._thread_lock:
+            n = len(self._data['system_hashes'])
+            if n:
+                self._data['system_hashes'] = {}
+                self._mark_dirty()
+        return n
 
 
 #  Менеджер доверенных диапазонов 
@@ -532,3 +625,64 @@ class LocalChecker:
             stats['already_checked'], stats['system_app'],
         )
         return {'pending': pending, 'skipped': skipped, 'stats': stats}
+
+#  Загрузчик system_hashes из файла 
+
+_SHA256_FULL_RE = re.compile(r'[0-9a-f]{64}')
+
+SYSTEM_HASHES_DEFAULT_PATH = Path('data/system_hashes.txt')
+
+
+def load_system_hashes_from_file(
+    store: LocalStore,
+    path: str | Path = SYSTEM_HASHES_DEFAULT_PATH,
+) -> int:
+    """
+    Загружает system_hashes из текстового файла, полностью заменяя
+    содержимое таблицы system_hashes в LocalStore.
+
+    Формат строки:  <sha256>  <app_name>  [<notes>...]
+    Комментарии — строки, начинающиеся с '#'. Пустые строки игнорируются.
+
+    Если файл отсутствует — ничего не делаем (возвращаем 0).
+    Если файл есть, но пустой — таблица system_hashes очищается.
+    Возвращает число успешно загруженных записей.
+    """
+    path = Path(path)
+    if not path.is_file():
+        log.info('system_hashes: файл %s не найден — пропускаем', path)
+        return 0
+
+    parsed: list[tuple[str, str, str | None]] = []
+    with path.open('r', encoding='utf-8') as f:
+        for lineno, raw in enumerate(f, 1):
+            line = raw.strip()
+            if not line or line.startswith('#'):
+                continue
+            parts = line.split(None, 2)
+            if len(parts) < 2:
+                log.warning(
+                    'system_hashes:%d: ожидается "<sha256> <app_name> [notes]"',
+                    lineno,
+                )
+                continue
+            sha = parts[0].lower()
+            if not _SHA256_FULL_RE.fullmatch(sha):
+                log.warning('system_hashes:%d: невалидный sha256: %r', lineno, parts[0])
+                continue
+            app = parts[1]
+            notes = parts[2] if len(parts) > 2 else None
+            parsed.append((sha, app, notes))
+
+    # файл есть — он источник истины, заменяем содержимое целиком
+    cleared = store.clear_system_hashes()
+    if parsed:
+        with store.batch():
+            for sha, app, notes in parsed:
+                store.add_system_hash(sha, app, notes)
+
+    log.info(
+        'system_hashes: загружено %d из %s (удалено старых: %d)',
+        len(parsed), path, cleared,
+    )
+    return len(parsed)
