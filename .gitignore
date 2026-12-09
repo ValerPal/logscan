@@ -1,3 +1,5 @@
 .env/
 __pycache__/
 *.pyc
+data/local_store.json
+data/local_store.json.lock
