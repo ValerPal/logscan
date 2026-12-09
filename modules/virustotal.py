@@ -1,0 +1,364 @@
+"""Модуль взаимодействия с VirusTotal API v3.
+
+Требует API-ключ (public: 4 запроса/мин, 500/день) — либо явную строку
+"mock" для offline-режима без сети. Пустой/отсутствующий ключ — ошибка.
+
+Лимиты соблюдаются потокобезопасным RateLimiter и обработкой 429
+(Retry-After + экспоненциальный backoff). Запросы к API выполняются
+параллельно пулом потоков, но перед каждым вызовом потоки упираются
+в общий лимитер.
+"""
+
+from __future__ import annotations
+
+import logging
+import threading
+import time
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timezone
+from typing import Iterable
+
+import requests
+
+from .local_check import LocalStore
+
+log = logging.getLogger(__name__)
+
+BASE_URL = 'https://www.virustotal.com/api/v3'
+HTTP_TIMEOUT = 30
+DEFAULT_PER_MINUTE = 4
+DEFAULT_MAX_WORKERS = 4
+MAX_RETRIES = 5
+DAILY_QUOTA = 500
+DAILY_WARN_AT = 480
+
+# Пороги вердикта
+MALICIOUS_MIN = 3
+SUSPICIOUS_MIN = 2
+
+
+#  Исключения 
+
+class VTError(Exception):
+    """Общая ошибка клиента VT."""
+
+
+class QuotaExceeded(VTError):
+    """Дневная квота исчерпана."""
+
+
+#  Rate limiter 
+
+class RateLimiter:
+    """
+    Потокобезопасный «скользящий стакан»: не более per_minute вызовов
+    за любые 60 секунд. Если слот занят — sleep до его освобождения.
+    """
+
+    def __init__(self, per_minute: int) -> None:
+        self.per_minute = max(1, per_minute)
+        self._calls: deque[float] = deque()
+        self._lock = threading.Lock()
+
+    def acquire(self) -> None:
+        while True:
+            with self._lock:
+                now = time.monotonic()
+                while self._calls and now - self._calls[0] >= 60.0:
+                    self._calls.popleft()
+                if len(self._calls) < self.per_minute:
+                    self._calls.append(now)
+                    return
+                wait = 60.0 - (now - self._calls[0]) + 0.1
+            log.debug('RateLimiter: ждём %.1f с', wait)
+            time.sleep(wait)
+
+
+#  Клиент 
+
+class VirusTotalClient:
+    """Клиент VT с rate limiting, ретраями и записью результатов в LocalStore."""
+
+        def __init__(
+        self,
+        api_key: str | None,
+        store: LocalStore | None = None,
+        per_minute: int = DEFAULT_PER_MINUTE,
+        max_workers: int = DEFAULT_MAX_WORKERS,
+        timeout: int = HTTP_TIMEOUT,
+    ) -> None:
+        if not api_key:
+            raise ValueError(
+                'VirusTotal API-ключ обязателен. '
+                'Передайте --api-key <ключ> или --api-key mock для mock-режима.'
+            )
+        self._mock = (api_key == self.MOCK_KEY)
+        self._store = store
+        self._timeout = timeout
+        self._max_workers = max_workers
+        self._limiter = RateLimiter(per_minute)
+        self._quota_exceeded = threading.Event()
+        self._requests_today = 0
+        self._counter_lock = threading.Lock()
+
+        self._session = requests.Session()
+        if self._mock:
+            log.info('VirusTotalClient: mock-режим (сеть не используется)')
+        else:
+            self._session.headers.update({
+                'x-apikey': api_key,
+                'accept': 'application/json',
+                'user-agent': 'logscan/1.0 (+scanner)',
+            })
+            log.info('VirusTotalClient: реальный режим (per_minute=%d)', per_minute)
+
+    #  низкий уровень 
+
+    @staticmethod
+    def _error_code(resp: requests.Response) -> str:
+        try:
+            return resp.json().get('error', {}).get('code', '') or ''
+        except ValueError:
+            return ''
+
+    @staticmethod
+    def _retry_after(resp: requests.Response, attempt: int) -> float:
+        header = resp.headers.get('Retry-After', '')
+        if header.isdigit():
+            return float(header)
+        return 60.0 * (attempt + 1)
+
+    def _request(self, path: str) -> dict | None:
+        """
+        GET с ретраями. Возвращает JSON или None для 404.
+        Бросает VTError / QuotaExceeded — вызывающий код решает, что делать.
+        """
+        if self._quota_exceeded.is_set():
+            raise QuotaExceeded('дневная квота VT исчерпана')
+
+        url = f'{BASE_URL}{path}'
+        for attempt in range(MAX_RETRIES):
+            self._limiter.acquire()
+            with self._counter_lock:
+                self._requests_today += 1
+                n = self._requests_today
+            if n == DAILY_WARN_AT:
+                log.warning('VT: использовано %d/%d дневных запросов', n, DAILY_QUOTA)
+
+            try:
+                resp = self._session.get(url, timeout=self._timeout)
+            except requests.RequestException as exc:
+                if attempt == MAX_RETRIES - 1:
+                    raise VTError(f'сетевая ошибка: {exc}') from exc
+                delay = 2 ** attempt
+                log.warning('VT: сеть упала (%s), повтор через %d с', exc, delay)
+                time.sleep(delay)
+                continue
+
+            status = resp.status_code
+            if status == 200:
+                return resp.json()
+            if status == 404:
+                return None
+            if status == 401:
+                raise VTError('401: ключ отклонён')
+            if status == 403:
+                raise VTError(f'403: нет доступа к {path}')
+
+            if status == 429:
+                code = self._error_code(resp)
+                if code == 'QuotaExceededError':
+                    self._quota_exceeded.set()
+                    raise QuotaExceeded('дневная квота VT исчерпана')
+                delay = self._retry_after(resp, attempt)
+                log.warning('VT: 429, ждём %.0f с (попытка %d)', delay, attempt + 1)
+                time.sleep(delay)
+                continue
+
+            if status >= 500:
+                delay = 2 ** attempt
+                log.warning('VT: %d, повтор через %d с', status, delay)
+                time.sleep(delay)
+                continue
+
+            raise VTError(f'{status}: {resp.text[:200]}')
+
+        raise VTError(f'не удалось получить {path} после {MAX_RETRIES} попыток')
+
+    #  нормализация 
+
+    @staticmethod
+    def _classify(stats: dict | None) -> str:
+        if not stats:
+            return 'unknown'
+        malicious = int(stats.get('malicious', 0))
+        suspicious = int(stats.get('suspicious', 0))
+        if malicious >= MALICIOUS_MIN:
+            return 'malicious'
+        if malicious >= 1 or suspicious >= SUSPICIOUS_MIN:
+            return 'suspicious'
+        if malicious == 0 and suspicious == 0 and (
+            stats.get('harmless', 0) or stats.get('undetected', 0)
+        ):
+            return 'clean'
+        return 'unknown'
+
+    @staticmethod
+    def _iso_date(epoch: int | None) -> str | None:
+        if not epoch:
+            return None
+        return datetime.fromtimestamp(epoch, tz=timezone.utc).isoformat()
+
+    def _normalize(
+        self, indicator: str, indicator_type: str, payload: dict | None,
+    ) -> dict:
+        base = {
+            'indicator': indicator,
+            'indicator_type': indicator_type,
+            'verdict': 'unknown',
+            'malicious': 0,
+            'suspicious': 0,
+            'harmless': 0,
+            'undetected': 0,
+            'last_analysis_date': None,
+            'raw_response': None,
+            'error': None,
+        }
+        if payload is None:
+            base['verdict'] = 'not_found'
+            return base
+
+        attrs = (payload.get('data') or {}).get('attributes') or {}
+        stats = attrs.get('last_analysis_stats') or {}
+        base.update(
+            verdict=self._classify(stats),
+            malicious=int(stats.get('malicious', 0)),
+            suspicious=int(stats.get('suspicious', 0)),
+            harmless=int(stats.get('harmless', 0)),
+            undetected=int(stats.get('undetected', 0)),
+            last_analysis_date=self._iso_date(attrs.get('last_analysis_date')),
+            raw_response=payload,
+        )
+        return base
+
+    #  публичные проверки одного индикатора 
+
+    def get_ip_report(self, ip: str) -> dict:
+        if self._mock:
+            return self._normalize(ip, 'ipv4' if ':' not in ip else 'ipv6', None)
+        try:
+            payload = self._request(f'/ip_addresses/{ip}')
+        except QuotaExceeded:
+            return {**self._normalize(ip, 'ipv4', None),
+                    'verdict': 'quota_exceeded',
+                    'error': 'quota exceeded'}
+        except VTError as exc:
+            log.error('VT ip=%s: %s', ip, exc)
+            return {**self._normalize(ip, 'ipv4', None),
+                    'verdict': 'error', 'error': str(exc)}
+        return self._normalize(ip, 'ipv4' if ':' not in ip else 'ipv6', payload)
+
+    def get_file_report(self, sha256: str) -> dict:
+        if self._mock:
+            return self._normalize(sha256, 'sha256', None)
+        try:
+            payload = self._request(f'/files/{sha256}')
+        except QuotaExceeded:
+            return {**self._normalize(sha256, 'sha256', None),
+                    'verdict': 'quota_exceeded',
+                    'error': 'quota exceeded'}
+        except VTError as exc:
+            log.error('VT sha256=%s: %s', sha256, exc)
+            return {**self._normalize(sha256, 'sha256', None),
+                    'verdict': 'error', 'error': str(exc)}
+        return self._normalize(sha256, 'sha256', payload)
+
+    #  пакетная проверка 
+
+    def check_batch(self, pending: list[dict]) -> list[dict]:
+        """
+        pending — список findings от LocalChecker (status='pending').
+        Возвращает список нормализованных результатов в том же порядке.
+
+        Параллельно, но с общим RateLimiter. Результаты (кроме error/
+        quota_exceeded) пишутся в LocalStore одним батчем.
+        """
+        if not pending:
+            return []
+
+        # дедуп по (type, indicator) на случай, если LocalChecker что-то пропустил
+        unique: dict[tuple[str, str], dict] = {}
+        for f in pending:
+            key = (f['indicator_type'], f['indicator'])
+            unique.setdefault(key, f)
+
+        results: list[dict] = []
+        log.info('VT: к проверке %d уникальных индикаторов', len(unique))
+
+        with ThreadPoolExecutor(max_workers=self._max_workers,
+                                thread_name_prefix='vt') as pool:
+            futures = {}
+            for (itype, indicator), _f in unique.items():
+                if itype in ('ipv4', 'ipv6'):
+                    fut = pool.submit(self.get_ip_report, indicator)
+                elif itype == 'sha256':
+                    fut = pool.submit(self.get_file_report, indicator)
+                else:
+                    log.warning('VT: неизвестный тип %s, пропуск', itype)
+                    continue
+                futures[fut] = (itype, indicator)
+
+            for fut in as_completed(futures):
+                try:
+                    results.append(fut.result())
+                except Exception:
+                    itype, indicator = futures[fut]
+                    log.exception('VT: непойманная ошибка для %s', indicator)
+                    results.append({
+                        **self._normalize(indicator, itype, None),
+                        'verdict': 'error',
+                        'error': 'unhandled exception',
+                    })
+
+        # запись в LocalStore — одним батчем
+        if self._store is not None:
+            self._persist(results)
+
+        log.info(
+            'VT: готово (malicious=%d, suspicious=%d, clean=%d, '
+            'not_found=%d, error/quota=%d)',
+            sum(1 for r in results if r['verdict'] == 'malicious'),
+            sum(1 for r in results if r['verdict'] == 'suspicious'),
+            sum(1 for r in results if r['verdict'] == 'clean'),
+            sum(1 for r in results if r['verdict'] == 'not_found'),
+            sum(1 for r in results if r['verdict'] in ('error', 'quota_exceeded')),
+        )
+        return results
+
+    def _persist(self, results: Iterable[dict]) -> None:
+        if self._store is None:
+            return
+        with self._store.batch():
+            for r in results:
+                if r['verdict'] in ('error', 'quota_exceeded'):
+                    continue  # не пишем неудачные проверки как «проверенные»
+                if r['indicator_type'] in ('ipv4', 'ipv6'):
+                    self._store.upsert_checked_ip(
+                        r['indicator'], r['verdict'], r['raw_response'],
+                    )
+                elif r['indicator_type'] == 'sha256':
+                    self._store.upsert_checked_hash(
+                        r['indicator'], r['verdict'], r['raw_response'],
+                    )
+
+    #  завершение 
+
+    def close(self) -> None:
+        self._session.close()
+
+    def __enter__(self) -> 'VirusTotalClient':
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
