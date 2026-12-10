@@ -278,15 +278,19 @@ class TestRetryAfter(unittest.TestCase):
 # --- _request -------------------------------------------------------------
 
 class TestRequestMockMode(unittest.TestCase):
-    def test_mock_does_not_hit_network(self):
+    def test_mock_ip_does_not_hit_network(self):
         client = VirusTotalClient('mock')
         with patch.object(client._session, 'get') as mock_get:
-            with self.assertRaises(VTError):
-                # mock-режим не должен дойти до _request — он в get_ip_report
-                # Проверяем, что и прямой вызов _request не идёт в сеть
-                # (в mock нет специальной ветки, но get_* её обходит)
-                pass
-            mock_get.assert_not_called()
+            result = client.get_ip_report('8.8.8.8')
+        mock_get.assert_not_called()
+        self.assertEqual(result['verdict'], 'not_found')
+
+    def test_mock_file_does_not_hit_network(self):
+        client = VirusTotalClient('mock')
+        with patch.object(client._session, 'get') as mock_get:
+            result = client.get_file_report('a' * 64)
+        mock_get.assert_not_called()
+        self.assertEqual(result['verdict'], 'not_found')
 
 
 class TestRequestErrors(unittest.TestCase):
