@@ -27,6 +27,7 @@ from modules.local_check import (
     file_lock,
     load_system_hashes_from_file,
 )
+import shutil
 
 
 # --- Хелперы --------------------------------------------------------------
@@ -44,34 +45,17 @@ class TempStoreCase(unittest.TestCase):
 
     def setUp(self) -> None:
         self.tmpdir = Path(tempfile.mkdtemp(prefix='local_check_test_'))
-        self.addCleanup(self._cleanup)
-
-    def _cleanup(self) -> None:
-        for child in self.tmpdir.iterdir():
-            try:
-                child.unlink()
-            except OSError:
-                pass
-        try:
-            self.tmpdir.rmdir()
-        except OSError:
-            pass
+        self.addCleanup(shutil.rmtree, self.tmpdir, ignore_errors=True)
 
     def make_store(self, name: str = 'store.json', **kwargs) -> LocalStore:
         return LocalStore(self.tmpdir / name, **kwargs)
 
 
 # --- atomic_write_json ---------------------------------------------------
-
 class TestAtomicWriteJson(unittest.TestCase):
     def setUp(self):
         self.tmpdir = Path(tempfile.mkdtemp(prefix='atomic_test_'))
-        self.addCleanup(self._cleanup)
-
-    def _cleanup(self):
-        for child in self.tmpdir.iterdir():
-            child.unlink()
-        self.tmpdir.rmdir()
+        self.addCleanup(shutil.rmtree, self.tmpdir, ignore_errors=True)
 
     def test_writes_file(self):
         path = self.tmpdir / 'a' / 'b' / 'file.json'
@@ -320,14 +304,29 @@ class TestLocalStoreBatch(TempStoreCase):
         self.assertEqual(calls['n'], 1)
         self.assertEqual(len(store._data['checked_ips']), 50)
 
-    def test_batch_propagates_exception(self):
+    def test_batch_flushes_on_exception(self):
         store = self.make_store()
+        original_flush = store.flush
+        calls = {'n': 0}
+
+        def counting_flush():
+            calls['n'] += 1
+            return original_flush()
+
+        store.flush = counting_flush
+
         with self.assertRaises(RuntimeError):
             with store.batch():
                 store.upsert_checked_ip('8.8.8.8', 'clean')
                 raise RuntimeError('boom')
-        # Внутри batch flush не вызывался — _dirty должен остаться True
-        self.assertTrue(store._dirty)
+
+        # flush вызван в finally, изменения не потеряны
+        self.assertEqual(calls['n'], 1)
+        self.assertFalse(store._dirty)
+
+        # данные попали на диск — можно прочитать новым инстансом
+        reloaded = LocalStore(self.tmpdir / 'store.json')
+        self.assertIsNotNone(reloaded.get_checked_ip('8.8.8.8'))
 
 
 class TestLocalStoreGc(TempStoreCase):
@@ -500,9 +499,9 @@ class TestTrustedRangesManager(TempStoreCase):
             ('aws', bad_loader),
             ('google', _mock_loader([ipaddress.ip_network('8.8.8.0/24')])),
         ])
-        mgr.start()
+        with self.assertLogs('modules.local_check', level='ERROR'):
+            mgr.start()
         try:
-            # google загрузился, aws — нет
             self.assertTrue(mgr.is_trusted('8.8.8.8'))
         finally:
             mgr.stop()
@@ -735,12 +734,8 @@ class TestLoadSystemHashesFromFile(TempStoreCase):
 class TestFileLock(unittest.TestCase):
     def setUp(self):
         self.tmpdir = Path(tempfile.mkdtemp(prefix='lock_test_'))
-        self.addCleanup(self._cleanup)
+        self.addCleanup(shutil.rmtree, self.tmpdir, ignore_errors=True)
 
-    def _cleanup(self):
-        for p in self.tmpdir.iterdir():
-            p.unlink()
-        self.tmpdir.rmdir()
 
     def test_serializes_writers(self):
         """Два потока пишут через LocalStore — файл всегда валиден."""
