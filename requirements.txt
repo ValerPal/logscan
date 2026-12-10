@@ -4,3 +4,5 @@ idna==3.21
 ipaddress==1.0.23
 requests==2.34.2
 urllib3==2.8.0
+aiogram>=3.13
+python-dotenv>=1.0
