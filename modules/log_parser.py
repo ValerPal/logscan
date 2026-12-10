@@ -60,7 +60,7 @@ SHA256_RE = re.compile(r'(?<![0-9a-fA-F])[0-9a-fA-F]{64}(?![0-9a-fA-F])')
 
 _VERSION_BEFORE_RE = re.compile(
     r'(?:^|[^A-Za-z0-9_])'
-    r'(?:v|ver\.?|version|release|build|rev\.?|revision)\.?\s*$',
+    r'(?:v|ver\.?|version|release|build|rev\.?|revision)\.?[:=\s]*$',
     re.IGNORECASE,
 )
 _VERSION_AFTER_RE = re.compile(
