@@ -1,8 +1,5 @@
-certifi==2026.11.20
-charset-normalizer==3.5.3
-idna==3.21
-ipaddress==1.0.23
-requests==2.34.2
-urllib3==2.8.0
-aiogram>=3.13
-python-dotenv>=1.0
+# Log scanner — Python 3.10+
+# Минимальный набор. Транзитивные зависимости pip подтянет сам.
+requests>=2.31,<3
+aiogram>=3.13,<4
+python-dotenv>=1.0,<2
