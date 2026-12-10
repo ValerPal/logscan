@@ -13,6 +13,7 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
+import shutil
 
 try:
     import aiogram  # noqa: F401
@@ -21,6 +22,7 @@ except ImportError:
     HAS_AIOGRAM = False
 
 if HAS_AIOGRAM:
+    from aiogram.types import Message
     from modules import tgbot as tgbot_mod
     from modules.tgbot import (
         ActiveScan,
@@ -39,7 +41,7 @@ if HAS_AIOGRAM:
 # --- Хелперы --------------------------------------------------------------
 
 def _make_msg(user_id: int, chat_id: int = 100, text: str = '') -> MagicMock:
-    msg = MagicMock()
+    msg = MagicMock(spec=Message)
     msg.from_user = MagicMock(id=user_id)
     msg.chat = MagicMock(id=chat_id)
     msg.text = text
@@ -186,19 +188,19 @@ class TestFormatProgress(unittest.TestCase):
 
 @unittest.skipUnless(HAS_AIOGRAM, 'aiogram not installed')
 class TestNewOutput(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix='tgbot_out_'))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+
     def test_creates_dir_and_file(self):
-        tmp = Path(tempfile.mkdtemp())
-        self.addCleanup(lambda: [p.unlink() for p in tmp.iterdir()] and tmp.rmdir())
-        cfg = MagicMock(output_dir=tmp / 'reports', fmt='csv')
+        cfg = MagicMock(output_dir=self.tmp / 'reports', fmt='csv')
         path = _new_output(cfg)
         self.assertTrue(cfg.output_dir.is_dir())
         self.assertTrue(path.name.startswith('report_'))
         self.assertEqual(path.suffix, '.csv')
 
     def test_prefix(self):
-        tmp = Path(tempfile.mkdtemp())
-        self.addCleanup(lambda: [p.unlink() for p in tmp.iterdir()] and tmp.rmdir())
-        cfg = MagicMock(output_dir=tmp, fmt='json')
+        cfg = MagicMock(output_dir=self.tmp, fmt='json')
         path = _new_output(cfg, prefix='resume')
         self.assertTrue(path.name.startswith('resume_'))
         self.assertEqual(path.suffix, '.json')
@@ -430,16 +432,17 @@ class TestResumeSessionsOnStartup(unittest.IsolatedAsyncioTestCase):
             {'id': 'def', 'log_file': '/b', 'remaining': 2, 'attempts': 2},
         ]
 
-        with patch('modules.tgbot._schedule_resume',
-                   new=AsyncMock()) as mock_sched, \
-             patch('modules.tgbot.asyncio.create_task') as mock_create:
-            await _resume_sessions_on_startup(bot, cfg)
+        captured = []
 
-        self.assertEqual(mock_create.call_count, 2)
-        # _schedule_resume вызывается дважды с правильными log_file
-        self.assertEqual(mock_sched.await_count, 2)
-        calls = [c.kwargs['log_file'] for c in mock_sched.await_args_list]
-        self.assertEqual(sorted(calls), ['/a', '/b'])
+        async def fake_schedule(**kwargs):
+            captured.append(kwargs)
+
+        with patch('modules.tgbot._schedule_resume', new=fake_schedule):
+            await _resume_sessions_on_startup(bot, cfg)
+            await asyncio.sleep(0)  # дать созданным таскам выполниться
+
+        self.assertEqual(len(captured), 2)
+        self.assertEqual(sorted(c['log_file'] for c in captured), ['/a', '/b'])
 
 
 if __name__ == '__main__':

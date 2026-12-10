@@ -131,7 +131,7 @@ def _new_output(config: BotConfig, prefix: str = 'report') -> Path:
     return config.output_dir / f"{prefix}_{int(time.time())}.{config.fmt}"
 
 
-def _format_progress(stage: str, done: int, total: int, extra: dict | None) -> str:
+def _format_progress(stage: str, done: int = 0, total: int = 0, extra: dict | None = None,) -> str:
     if stage == 'parsing':
         return '🔍 Парсинг лога…'
     if stage == 'local_check':
