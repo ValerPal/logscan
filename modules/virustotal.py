@@ -11,6 +11,9 @@
 Дневная квота отслеживается по UTC-дате: при смене дня счётчик
 и флаг quota_exceeded сбрасываются, поэтому длинный скан может
 «пережить» полночь.
+
+Поддерживается кооперативная отмена (cancel_event) и прогресс-колбэк
+(done, total) — используется Telegram-ботом для /cancel и индикатора.
 """
 
 from __future__ import annotations
@@ -21,7 +24,7 @@ import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, datetime, timezone
-from typing import Iterable
+from typing import Callable, Iterable
 
 import requests
 
@@ -37,7 +40,6 @@ MAX_RETRIES = 5
 DAILY_QUOTA = 500
 DAILY_WARN_AT = 480
 
-# Пороги вердикта
 MALICIOUS_MIN = 3
 SUSPICIOUS_MIN = 2
 
@@ -132,7 +134,7 @@ class VirusTotalClient:
             return
         with self._counter_lock:
             if self._requests_date == today:
-                return  # другой поток уже сбросил
+                return
             log.info('VT: новый день UTC (%s), счётчик %d -> 0',
                      today, self._requests_today)
             self._requests_today = 0
@@ -307,8 +309,26 @@ class VirusTotalClient:
     # --- пакетная проверка ---
 
     def check_batch(
-        self, pending: list[dict], limit: int | None = None,
+        self,
+        pending: list[dict],
+        limit: int | None = None,
+        cancel_event: threading.Event | None = None,
+        progress_cb: Callable[[int, int], None] | None = None,
     ) -> list[dict]:
+        """
+        pending — список findings от LocalChecker (status='pending').
+        Возвращает список нормализованных результатов в порядке завершения.
+
+        limit — мягкий лимит на прогон (сверх него — синтетические
+        quota_exceeded без сети).
+
+        cancel_event — при установке новые задачи, ещё не дошедшие до
+        HTTP-запроса, сразу возвращают verdict='cancelled'. Уже
+        запущенные запросы завершаются штатно (≤4 шт. в полёте).
+
+        progress_cb — вызывается после каждого завершённого индикатора
+        как (done, total). total — размер to_check.
+        """
         if not pending:
             return []
 
@@ -323,14 +343,18 @@ class VirusTotalClient:
         else:
             to_check, deferred = items, []
 
+        total = len(to_check)
+        done = 0
         results: list[dict] = []
         with ThreadPoolExecutor(max_workers=self._max_workers,
                                 thread_name_prefix='vt') as pool:
             futures = {
-                pool.submit(self._dispatch, itype, ind): (itype, ind)
+                pool.submit(self._dispatch, itype, ind, cancel_event):
+                    (itype, ind)
                 for (itype, ind), _ in to_check
             }
             for fut in as_completed(futures):
+                done += 1
                 try:
                     results.append(fut.result())
                 except Exception:
@@ -339,6 +363,11 @@ class VirusTotalClient:
                     results.append({**self._normalize(ind, itype, None),
                                     'verdict': 'error',
                                     'error': 'unhandled exception'})
+                if progress_cb is not None:
+                    try:
+                        progress_cb(done, total)
+                    except Exception:
+                        log.exception('progress_cb failed')
 
         for (itype, ind), _ in deferred:
             results.append({**self._normalize(ind, itype, None),
@@ -350,7 +379,14 @@ class VirusTotalClient:
 
         return results
 
-    def _dispatch(self, itype: str, indicator: str) -> dict:
+    def _dispatch(
+        self, itype: str, indicator: str,
+        cancel_event: threading.Event | None = None,
+    ) -> dict:
+        if cancel_event is not None and cancel_event.is_set():
+            return {**self._normalize(indicator, itype, None),
+                    'verdict': 'cancelled',
+                    'error': 'cancelled by user'}
         if itype in ('ipv4', 'ipv6'):
             return self.get_ip_report(indicator)
         if itype == 'sha256':
@@ -362,8 +398,8 @@ class VirusTotalClient:
             return
         with self._store.batch():
             for r in results:
-                if r['verdict'] in ('error', 'quota_exceeded'):
-                    continue  # не пишем неудачные проверки как «проверенные»
+                if r['verdict'] in ('error', 'quota_exceeded', 'cancelled'):
+                    continue
                 if r['indicator_type'] in ('ipv4', 'ipv6'):
                     self._store.upsert_checked_ip(
                         r['indicator'], r['verdict'], r['raw_response'],
