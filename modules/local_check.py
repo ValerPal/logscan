@@ -7,21 +7,23 @@
 - SHA256 ключевых системных приложений.
 
 Хранилище — один JSON-файл с атомарной записью и файловым локом.
-GC по TTL: IP — 30 дней, SHA256 — 180 дней (настраивается).
+GC по TTL: IP — 30 дней, SHA256 — 180 дней, сессии — 7 дней (настраивается).
 """
 
 from __future__ import annotations
 
-import bisect          # ← новое
+import bisect
+import copy
 import ipaddress
 import json
 import logging
 import os
-import re            # ← новое (для system_hashes)
+import re
 import tempfile
 import threading
+import uuid
 from contextlib import contextmanager
-from datetime import datetime, timedelta, timezone   # ← добавлен timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable, Iterable, Iterator
 
@@ -29,7 +31,7 @@ import requests
 
 log = logging.getLogger(__name__)
 
-#  Источники доверенных диапазонов 
+# --- Источники доверенных диапазонов --------------------------------------
 
 AWS_URL = 'https://ip-ranges.amazonaws.com/ip-ranges.json'
 GOOG_URL = 'https://www.gstatic.com/ipranges/goog.json'
@@ -85,7 +87,7 @@ LOADERS: list[tuple[str, Loader]] = [
 ]
 
 
-#  Утилиты 
+# --- Утилиты --------------------------------------------------------------
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
@@ -111,7 +113,7 @@ def atomic_write_json(path: Path, data: dict) -> None:
         raise
 
 
-#  Межпроцессный лок 
+# --- Межпроцессный лок ----------------------------------------------------
 
 try:
     import fcntl
@@ -148,6 +150,7 @@ def file_lock(lock_path: Path) -> Iterator[None]:
         finally:
             f.close()
 
+
 # --- Быстрый индекс диапазонов (bisect) -----------------------------------
 
 def _build_ranges_index(
@@ -180,7 +183,7 @@ def _in_ranges(addr_int: int, ranges: list[tuple[int, int]]) -> bool:
     return addr_int <= end
 
 
-#  JSON-хранилище 
+# --- JSON-хранилище -------------------------------------------------------
 
 class LocalStore:
     """
@@ -192,7 +195,9 @@ class LocalStore:
           "trusted_ranges": {source: {"updated_at": ..., "networks": [...]}, ...},
           "checked_ips":    {ip: {ip_version, first_seen, last_seen, verdict, last_response, check_count}},
           "checked_hashes": {sha256: {first_seen, last_seen, verdict, last_response, check_count}},
-          "system_hashes":  {sha256: {app_name, notes, added_at}}
+          "system_hashes":  {sha256: {app_name, notes, added_at}},
+          "sessions":       {session_id: {created_at, log_file, filtered,
+                                          vt_results, remaining_indicators, attempts}}
         }
 
     Особенности:
@@ -210,13 +215,12 @@ class LocalStore:
 
     SCHEMA_VERSION = 1
 
-    SCHEMA_VERSION = 1
-
     def __init__(
         self,
         path: str | Path,
         ip_ttl_days: int = 30,
         hash_ttl_days: int = 180,
+        session_ttl_days: int = 7,
         gc_on_start: bool = True,
     ) -> None:
         self.path = Path(path)
@@ -226,12 +230,12 @@ class LocalStore:
         self._dirty = False
         self._ip_ttl_days = ip_ttl_days
         self._hash_ttl_days = hash_ttl_days
+        self._session_ttl_days = session_ttl_days
         self._data = self._load()
         if gc_on_start:
             self.gc()
 
-
-    #  низкоуровневое 
+    # --- низкоуровневое ---
 
     def _default_data(self) -> dict:
         return {
@@ -240,6 +244,7 @@ class LocalStore:
             'checked_ips': {},
             'checked_hashes': {},
             'system_hashes': {},
+            'sessions': {},
         }
 
     def _load(self) -> dict:
@@ -256,14 +261,15 @@ class LocalStore:
             )
             return self._default_data()
 
-        # мягкая валидация: недостающие ключи добиваем умолчаниями
         for key, default in self._default_data().items():
             if key not in data:
                 data[key] = default
         log.info(
-            'LocalStore: загружено (ips=%d, hashes=%d, sys_hashes=%d, sources=%d)',
+            'LocalStore: загружено (ips=%d, hashes=%d, sys_hashes=%d, '
+            'sources=%d, sessions=%d)',
             len(data['checked_ips']), len(data['checked_hashes']),
             len(data['system_hashes']), len(data['trusted_ranges']),
+            len(data.get('sessions', {})),
         )
         return data
 
@@ -301,7 +307,7 @@ class LocalStore:
                 self._in_batch = False
                 self.flush()
 
-    #  trusted_ranges 
+    # --- trusted_ranges ---
 
     def replace_trusted_ranges(self, source: str, networks: Iterable) -> None:
         """Заменяет диапазоны одного источника целиком."""
@@ -333,7 +339,7 @@ class LocalStore:
             entry = self._data['trusted_ranges'].get(source)
             return entry.get('updated_at') if entry else None
 
-    #  checked_ips 
+    # --- checked_ips ---
 
     def get_checked_ip(self, ip: str) -> dict | None:
         with self._thread_lock:
@@ -362,7 +368,7 @@ class LocalStore:
                 entry['check_count'] = int(entry.get('check_count', 0)) + 1
             self._mark_dirty()
 
-    #  checked_hashes 
+    # --- checked_hashes ---
 
     def get_checked_hash(self, sha256: str) -> dict | None:
         key = sha256.lower()
@@ -392,7 +398,7 @@ class LocalStore:
                 entry['check_count'] = int(entry.get('check_count', 0)) + 1
             self._mark_dirty()
 
-    #  system_hashes 
+    # --- system_hashes ---
 
     def get_system_hash(self, sha256: str) -> dict | None:
         key = sha256.lower()
@@ -413,47 +419,6 @@ class LocalStore:
                 'added_at': _now_iso(),
             }
             self._mark_dirty()
-    
-    # Garbage Collector
-    
-    def gc(self) -> dict:
-        """
-        Удаляет записи старше TTL.
-
-        Возвращает {'removed_ips': int, 'removed_hashes': int}.
-        Сравнение по ISO-строкам корректно (UTC, фиксированная ширина).
-        """
-        now = datetime.now(timezone.utc)
-        ip_cutoff = (now - timedelta(days=self._ip_ttl_days)).isoformat()
-        hash_cutoff = (now - timedelta(days=self._hash_ttl_days)).isoformat()
-
-        removed_ips = removed_hashes = 0
-        with self._thread_lock:
-            for ip in list(self._data['checked_ips']):
-                last_seen = self._data['checked_ips'][ip].get('last_seen', '')
-                if last_seen < ip_cutoff:
-                    del self._data['checked_ips'][ip]
-                    removed_ips += 1
-            for sha in list(self._data['checked_hashes']):
-                last_seen = self._data['checked_hashes'][sha].get('last_seen', '')
-                if last_seen < hash_cutoff:
-                    del self._data['checked_hashes'][sha]
-                    removed_hashes += 1
-            if removed_ips or removed_hashes:
-                self._mark_dirty()
-
-        if removed_ips or removed_hashes:
-            log.info(
-                'GC: удалено IP=%d (TTL %d дн.), хэшей=%d (TTL %d дн.)',
-                removed_ips, self._ip_ttl_days,
-                removed_hashes, self._hash_ttl_days,
-            )
-        else:
-            log.debug('GC: удалять нечего')
-        return {'removed_ips': removed_ips, 'removed_hashes': removed_hashes}
-    
-        
-    #  system_hashes (дополнение) 
 
     def clear_system_hashes(self) -> int:
         """Полностью очищает таблицу системных хэшей. Возвращает, сколько удалено."""
@@ -464,8 +429,135 @@ class LocalStore:
                 self._mark_dirty()
         return n
 
+    # --- sessions (отложенное возобновление) ---
 
-#  Менеджер доверенных диапазонов 
+    def find_session_by_log(self, log_file: str) -> tuple[str, dict] | None:
+        """Возвращает (session_id, session) для незавершённой сессии по log_file."""
+        with self._thread_lock:
+            for sid, s in self._data.get('sessions', {}).items():
+                if s.get('log_file') == log_file:
+                    return sid, copy.deepcopy(s)
+        return None
+
+    def create_session(
+        self,
+        *,
+        log_file: str,
+        filtered: dict,
+        vt_results: list[dict],
+        remaining: list[dict],
+    ) -> str:
+        """Сохраняет состояние скана для отложенного возобновления."""
+        session_id = uuid.uuid4().hex[:12]
+        with self._thread_lock:
+            self._data.setdefault('sessions', {})[session_id] = {
+                'created_at': _now_iso(),
+                'log_file': log_file,
+                'filtered': filtered,
+                'vt_results': vt_results,
+                'remaining_indicators': remaining,
+                'attempts': 1,
+            }
+            self._mark_dirty()
+        log.info('LocalStore: сессия %s создана (%d осталось)',
+                 session_id, len(remaining))
+        return session_id
+
+    def get_session(self, session_id: str) -> dict | None:
+        with self._thread_lock:
+            s = self._data.get('sessions', {}).get(session_id)
+            return copy.deepcopy(s) if s else None
+
+    def delete_session(self, session_id: str) -> bool:
+        with self._thread_lock:
+            sessions = self._data.get('sessions', {})
+            if session_id in sessions:
+                del sessions[session_id]
+                self._mark_dirty()
+                return True
+        return False
+
+    def list_sessions(self) -> list[dict]:
+        with self._thread_lock:
+            return [
+                {
+                    'id': sid,
+                    'created_at': s['created_at'],
+                    'log_file': s['log_file'],
+                    'remaining': len(s['remaining_indicators']),
+                    'attempts': s.get('attempts', 1),
+                }
+                for sid, s in self._data.get('sessions', {}).items()
+            ]
+
+    # --- Garbage Collector ---
+
+    def gc(self) -> dict:
+        """
+        Удаляет записи старше TTL.
+
+        - checked_ips    — старше self._ip_ttl_days      (по last_seen)
+        - checked_hashes — старше self._hash_ttl_days    (по last_seen)
+        - sessions       — старше self._session_ttl_days (по created_at)
+
+        Возвращает:
+            {'removed_ips': int, 'removed_hashes': int, 'removed_sessions': int}
+
+        Сравнение по ISO-строкам корректно: все timestamps пишутся в UTC
+        через datetime.now(timezone.utc).isoformat(), поэтому лексикографический
+        порядок совпадает с хронологическим.
+        """
+        now = datetime.now(timezone.utc)
+        ip_cutoff = (now - timedelta(days=self._ip_ttl_days)).isoformat()
+        hash_cutoff = (now - timedelta(days=self._hash_ttl_days)).isoformat()
+        session_cutoff = (now - timedelta(days=self._session_ttl_days)).isoformat()
+
+        removed_ips = 0
+        removed_hashes = 0
+        removed_sessions = 0
+
+        with self._thread_lock:
+            for ip in list(self._data['checked_ips']):
+                last_seen = self._data['checked_ips'][ip].get('last_seen', '')
+                if last_seen < ip_cutoff:
+                    del self._data['checked_ips'][ip]
+                    removed_ips += 1
+
+            for sha in list(self._data['checked_hashes']):
+                last_seen = self._data['checked_hashes'][sha].get('last_seen', '')
+                if last_seen < hash_cutoff:
+                    del self._data['checked_hashes'][sha]
+                    removed_hashes += 1
+
+            sessions = self._data.setdefault('sessions', {})
+            for sid in list(sessions):
+                created_at = sessions[sid].get('created_at', '')
+                if created_at < session_cutoff:
+                    del sessions[sid]
+                    removed_sessions += 1
+
+            if removed_ips or removed_hashes or removed_sessions:
+                self._mark_dirty()
+
+        if removed_ips or removed_hashes or removed_sessions:
+            log.info(
+                'GC: удалено IP=%d (TTL %d дн.), хэшей=%d (TTL %d дн.), '
+                'сессий=%d (TTL %d дн.)',
+                removed_ips, self._ip_ttl_days,
+                removed_hashes, self._hash_ttl_days,
+                removed_sessions, self._session_ttl_days,
+            )
+        else:
+            log.debug('GC: удалять нечего')
+
+        return {
+            'removed_ips': removed_ips,
+            'removed_hashes': removed_hashes,
+            'removed_sessions': removed_sessions,
+        }
+
+
+# --- Менеджер доверенных диапазонов ---------------------------------------
 
 class TrustedRangesManager:
     """
@@ -474,7 +566,7 @@ class TrustedRangesManager:
     - start(): первичная загрузка (из кэша LocalStore, если есть; иначе из сети)
       и запуск фонового потока;
     - stop(): остановка потока;
-    - is_trusted(ip): быстрая проверка из in-memory кэша.
+    - is_trusted(ip): O(log N) проверка по bisect из in-memory кэша.
     """
 
     def __init__(
@@ -486,10 +578,24 @@ class TrustedRangesManager:
         self._store = store
         self._refresh_interval = refresh_interval
         self._loaders = loaders if loaders is not None else LOADERS
-        self._networks: list = []
+        self._v4_ranges: list[tuple[int, int]] = []
+        self._v6_ranges: list[tuple[int, int]] = []
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
+
+    def _update_cache(self) -> None:
+        networks = self._store.load_trusted_networks()
+        v4, v6 = _build_ranges_index(networks)
+        with self._lock:
+            self._v4_ranges = v4
+            self._v6_ranges = v6
+        if not (v4 or v6):
+            log.warning(
+                'Доверенных диапазонов нет: все публичные IP пойдут на проверку'
+            )
+        else:
+            log.info('Диапазонов в памяти: v4=%d, v6=%d', len(v4), len(v6))
 
     def _refresh_once(self) -> None:
         for source_name, loader in self._loaders:
@@ -499,16 +605,7 @@ class TrustedRangesManager:
                 log.info('Загружено %d диапазонов (%s)', len(nets), source_name)
             except Exception:
                 log.exception('Не удалось загрузить диапазоны %s', source_name)
-
-        networks = self._store.load_trusted_networks()
-        with self._lock:
-            self._networks = networks
-        if not networks:
-            log.warning(
-                'Доверенных диапазонов нет: все публичные IP пойдут на проверку'
-            )
-        else:
-            log.info('Диапазонов в памяти: %d', len(networks))
+        self._update_cache()
 
     def _run(self) -> None:
         while not self._stop.wait(self._refresh_interval):
@@ -523,9 +620,8 @@ class TrustedRangesManager:
             log.info('Кэш пуст — первичная загрузка из сети')
             self._refresh_once()
         else:
-            with self._lock:
-                self._networks = networks
-            log.info('Загружено из кэша: %d диапазонов', len(networks))
+            self._update_cache()
+            log.info('Загружено из кэша')
 
         self._thread = threading.Thread(
             target=self._run, daemon=True, name='trusted-refresh'
@@ -543,11 +639,11 @@ class TrustedRangesManager:
         except ValueError:
             return False
         with self._lock:
-            networks = self._networks
-        return any(addr in net for net in networks)
+            ranges = self._v4_ranges if addr.version == 4 else self._v6_ranges
+        return _in_ranges(int(addr), ranges)
 
 
-#  Чекер 
+# --- Чекер ---------------------------------------------------------------
 
 class LocalChecker:
     """Фильтрует находки для отправки в VirusTotal."""
@@ -626,7 +722,8 @@ class LocalChecker:
         )
         return {'pending': pending, 'skipped': skipped, 'stats': stats}
 
-#  Загрузчик system_hashes из файла 
+
+# --- Загрузчик system_hashes из файла -------------------------------------
 
 _SHA256_FULL_RE = re.compile(r'[0-9a-f]{64}')
 
@@ -674,7 +771,6 @@ def load_system_hashes_from_file(
             notes = parts[2] if len(parts) > 2 else None
             parsed.append((sha, app, notes))
 
-    # файл есть — он источник истины, заменяем содержимое целиком
     cleared = store.clear_system_hashes()
     if parsed:
         with store.batch():
