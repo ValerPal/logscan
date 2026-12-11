@@ -38,28 +38,28 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     parser.add_argument(
-        '-log-file', dest='log_file', type=Path,
+        '--log-file', dest='log_file', type=Path,
         help='Путь к лог-файлу сервера для сканирования (CLI-режим)',
     )
     parser.add_argument(
-        '-api-key', dest='api_key', type=str, default=None,
+        '--api-key', dest='api_key', type=str, default=None,
         help="Ключ VirusTotal или 'mock' для offline-режима",
     )
     parser.add_argument(
-        '-output', dest='output', type=str, default=None,
+        '--output', dest='output', type=str, default=None,
         help="Путь к файлу отчёта или '-' для stdout (CLI-режим)",
     )
     parser.add_argument(
-        '-format', dest='fmt', choices=('csv', 'json'), default='csv',
+        '--format', dest='fmt', choices=('csv', 'json'), default='csv',
         help='Формат отчёта (CLI-режим)',
     )
     parser.add_argument(
-        '-vt-limit', dest='vt_limit', type=int, default=480,
+        '--vt-limit', dest='vt_limit', type=int, default=480,
         help='Мягкий лимит проверок VirusTotal за прогон (CLI-режим). '
              '0 — без лимита (не рекомендуется на public-ключе)',
     )
     parser.add_argument(
-        '-verbose', dest='verbose', action='store_true',
+        '--verbose', dest='verbose', action='store_true',
         help='Подробный вывод (уровень DEBUG)',
     )
     parser.add_argument(

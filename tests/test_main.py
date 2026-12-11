@@ -83,9 +83,9 @@ def _make_args(**overrides) -> argparse.Namespace:
 class TestParseArgs(unittest.TestCase):
     def test_defaults(self):
         args = parse_args([
-            '-log-file', 'x.log',
-            '-api-key', 'abc',
-            '-output', 'out.csv',
+            '--log-file', 'x.log',
+            '--api-key', 'abc',
+            '--output', 'out.csv',
         ])
         self.assertEqual(args.log_file, Path('x.log'))
         self.assertEqual(args.api_key, 'abc')
@@ -96,7 +96,7 @@ class TestParseArgs(unittest.TestCase):
         self.assertFalse(args.tgbot)
 
     def test_tgbot_flag(self):
-        args = parse_args(['--tgbot', '-api-key', 'mock'])
+        args = parse_args(['--tgbot', '--api-key', 'mock'])
         self.assertTrue(args.tgbot)
         # CLI-аргументы не обязательны в режиме бота
         self.assertIsNone(args.log_file)
@@ -104,28 +104,28 @@ class TestParseArgs(unittest.TestCase):
 
     def test_format_choices(self):
         args = parse_args([
-            '-log-file', 'x', '-api-key', 'k', '-output', 'o',
-            '-format', 'json',
+            '--log-file', 'x', '--api-key', 'k', '--output', 'o',
+            '--format', 'json',
         ])
         self.assertEqual(args.fmt, 'json')
 
     def test_format_invalid(self):
         with self.assertRaises(SystemExit):
             parse_args([
-                '-log-file', 'x', '-api-key', 'k', '-output', 'o',
-                '-format', 'xml',
+                '--log-file', 'x', '--api-key', 'k', '--output', 'o',
+                '--format', 'xml',
             ])
 
     def test_vt_limit_int(self):
         args = parse_args([
-            '-log-file', 'x', '-api-key', 'k', '-output', 'o',
-            '-vt-limit', '100',
+            '--log-file', 'x', '--api-key', 'k', '--output', 'o',
+            '--vt-limit', '100',
         ])
         self.assertEqual(args.vt_limit, 100)
 
     def test_verbose(self):
         args = parse_args([
-            '-log-file', 'x', '-api-key', 'k', '-output', 'o', '-verbose',
+            '--log-file', 'x', '--api-key', 'k', '--output', 'o', '--verbose',
         ])
         self.assertTrue(args.verbose)
 
@@ -478,7 +478,7 @@ class TestMain(unittest.TestCase):
         with patch('main.run_tgbot_mode', return_value=0) as mock_bot, \
              patch('main.run_cli') as mock_cli, \
              redirect_stderr(io.StringIO()):
-            code = main(['--tgbot', '-api-key', 'mock'])
+            code = main(['--tgbot', '--api-key', 'mock'])
         self.assertEqual(code, 0)
         mock_bot.assert_called_once()
         mock_cli.assert_not_called()
@@ -488,7 +488,7 @@ class TestMain(unittest.TestCase):
              patch('main.run_cli', return_value=0) as mock_cli, \
              redirect_stderr(io.StringIO()):
             code = main([
-                '-log-file', 'x', '-api-key', 'k', '-output', 'o',
+                '--log-file', 'x', '--api-key', 'k', '--output', 'o',
             ])
         self.assertEqual(code, 0)
         mock_cli.assert_called_once()
@@ -499,7 +499,7 @@ class TestMain(unittest.TestCase):
         with patch('dotenv.load_dotenv') as mock_load, \
              patch('main.run_cli', return_value=0), \
              redirect_stderr(io.StringIO()):
-            main(['-log-file', 'x', '-api-key', 'k', '-output', 'o'])
+            main(['--log-file', 'x', '--api-key', 'k', '--output', 'o'])
         mock_load.assert_called_once()
 
     def test_verbose_sets_debug(self):
@@ -507,8 +507,8 @@ class TestMain(unittest.TestCase):
              patch('main.configure_logging') as mock_log, \
              redirect_stderr(io.StringIO()):
             main([
-                '-log-file', 'x', '-api-key', 'k', '-output', 'o',
-                '-verbose',
+                '--log-file', 'x', '--api-key', 'k', '--output', 'o',
+                '--verbose',
             ])
         mock_log.assert_called_once_with(True)
 
