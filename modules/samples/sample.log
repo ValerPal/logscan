@@ -1,0 +1,38 @@
+2025-12-10T08:15:22Z sshd[2145]: Accepted password for deploy from 203.0.113.45 port 55221 ssh2
+2025-12-10T08:16:01Z sshd[2146]: Failed password for invalid user admin from 198.51.100.77 port 40012 ssh2
+2025-12-10T08:17:44Z kernel: [UFW BLOCK] IN=eth0 SRC=10.0.0.15 DST=10.0.0.1 LEN=60 TOS=0x00 PREC=0x00 TTL=64 ID=54321 DF PROTO=TCP SPT=44322 DPT=22 WINDOW=29200 RES=0x00 SYN URGP=0
+2025-12-10T08:18:12Z kernel: [UFW BLOCK] IN=eth0 SRC=192.168.1.50 DST=192.168.1.1 LEN=40 TOS=0x00 PREC=0x00 TTL=64 ID=0 DF PROTO=TCP SPT=33000 DPT=80
+2025-12-10T08:19:00Z systemd[1]: Started Daily apt download activities.
+2025-12-10T08:20:15Z kernel: [UFW BLOCK] IN=eth0 SRC=172.16.5.22 DST=172.16.5.1 LEN=52 TOS=0x00 PREC=0x00 TTL=128 ID=9876 DF PROTO=TCP SPT=49152 DPT=445
+2025-12-10T08:21:03Z sshd[2150]: Received disconnect from 185.225.17.104 port 22:11: Bye Bye [preauth]
+2025-12-10T08:21:45Z sshd[2151]: Invalid user oracle from 188.127.254.44 port 39001
+2025-12-10T08:22:10Z sshd[2152]: Failed password for root from 91.239.148.21 port 39002 ssh2
+2025-12-10T08:23:00Z dnsmasq[1234]: query[A] example.com from 10.0.0.53
+2025-12-10T08:23:01Z dnsmasq[1234]: forwarded example.com to 8.8.8.8
+2025-12-10T08:24:12Z curl[4521]: Downloading http://176.65.139.119/payload.sh
+2025-12-10T08:24:13Z curl[4521]: Connecting to 45.74.16.71:443
+2025-12-10T08:25:00Z fail2ban.actions[890]: Ban 164.68.120.30
+2025-12-10T08:26:30Z systemd[1]: Starting PackageKit Daemon...
+2025-12-10T08:27:00Z sshd[2160]: Connection from 52.94.12.34 port 55000 on 192.168.1.10 port 22
+2025-12-10T08:27:45Z sshd[2161]: Connection from 52.94.200.15 port 55001 on 192.168.1.10 port 22
+2025-12-10T08:28:10Z nginx[3321]: 198.51.100.23 - - [10/Dec/2025:08:28:10 +0000] "GET /admin HTTP/1.1" 404 162 "-" "curl/7.68.0"
+2025-12-10T08:28:55Z nginx[3321]: 203.0.113.88 - - [10/Dec/2025:08:28:55 +0000] "POST /login HTTP/1.1" 401 178 "-" "Mozilla/5.0"
+2025-12-10T08:29:20Z fail2ban.actions[890]: Ban 192.253.229.223
+2025-12-10T08:30:00Z sshd[2170]: Failed password for ubuntu from 91.92.242.30 port 40100 ssh2
+2025-12-10T08:31:11Z kernel: [UFW BLOCK] IN=eth0 SRC=2606:4700:4700::1111 DST=2001:db8::10 LEN=80 TC=0 HOPLIMIT=57 FLOWLBL=0 PROTO=TCP SPT=443 DPT=443
+2025-12-10T08:31:12Z kernel: [UFW BLOCK] IN=eth0 SRC=fe80::a00:27ff:fe4e:66a1 DST=ff02::1 LEN=80 TC=0 HOPLIMIT=255 FLOWLBL=0 PROTO=ICMPv6 TYPE=135 CODE=0
+2025-12-10T08:32:00Z sshd[2175]: Connection from 2001:db8:dead:beef::1 port 55010
+2025-12-10T08:33:00Z sshd[2176]: Failed password for test from fd00:dead:beef::1 port 55011 ssh2
+2025-12-10T08:34:20Z clamav[4001]: /usr/bin/ls: OK
+2025-12-10T08:34:21Z clamav[4001]: /usr/bin/bash: OK
+2025-12-10T08:34:22Z clamav[4001]: /usr/bin/openssl: OK
+2025-12-10T08:34:30Z clamav[4001]: /tmp/update.bin: FOUND SHA256 4140061E52A95ECD9E6C9F55E8A18F7FB1F0605FB26E1D8236EAF0DFDA04E866
+2025-12-10T08:34:31Z clamav[4001]: /var/tmp/invoice.pdf: FOUND SHA256 30f97ae88f8861eeadeb54854d47078724e52e2ef36dd847180663b7f5763168
+2025-12-10T08:34:32Z clamav[4001]: /home/user/download.exe: FOUND SHA256 eb19e504bd78def8ae2aa0285dce6015adb5f502f6118c5d9e6dbce54f431e63
+2025-12-10T08:34:33Z clamav[4001]: /opt/tool/helper: FOUND SHA256 36180d2d58566cc96ce963f7bfb35e947ee663a167ecaebcff70e8e709e06a17
+2025-12-10T08:35:00Z apt[3100]: Installing package nginx v1.24.0
+2025-12-10T08:35:01Z apt[3100]: Installing package openssl 1.1.1.1-1ubuntu2.1
+2025-12-10T08:36:00Z kernel: [UFW BLOCK] IN=eth0 SRC=1.1.1.1 DST=192.168.1.10 LEN=60 PROTO=TCP SPT=443 DPT=443
+2025-12-10T08:36:30Z kernel: [UFW BLOCK] IN=eth0 SRC=8.8.4.4 DST=192.168.1.10 LEN=60 PROTO=UDP SPT=53 DPT=5353
+2025-12-10T08:37:00Z cron[1200]: (root) CMD (command -v debian-sa1 > /dev/null && debian-sa1 1 1)
+2025-12-10T08:38:00Z systemd[1]: Reached target Multi-User System.
