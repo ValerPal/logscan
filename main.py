@@ -17,17 +17,9 @@ import logging
 import sys
 import time
 from pathlib import Path
+from modules.get_log import add_log_argument, setup_logging
 
 log = logging.getLogger('logscan')
-
-
-def configure_logging(verbose: bool) -> None:
-    level = logging.DEBUG if verbose else logging.INFO
-    logging.basicConfig(
-        level=level,
-        stream=sys.stderr,
-        format='%(asctime)s %(levelname)s %(name)s: %(message)s',
-    )
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -37,6 +29,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                     'VirusTotal → отчёт (CSV/JSON) или Telegram-бот.',
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
+    
+    add_log_argument(parser)          # ← добавить сюда
+      
     parser.add_argument(
         '--log-file', dest='log_file', type=Path,
         help='Путь к лог-файлу сервера для сканирования (CLI-режим)',
@@ -234,9 +229,10 @@ def run_tgbot_mode(args: argparse.Namespace) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
-    configure_logging(args.verbose)
+    log_path = setup_logging(verbose=args.verbose, log_spec=args.log)
+    if log_path is not None:
+        logging.getLogger('logscan').info('Логи также пишутся в %s', log_path)
 
-    # .env подгружаем, если установлен python-dotenv
     try:
         from dotenv import load_dotenv
         load_dotenv()

@@ -20,6 +20,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
+from modules.get_log import AUTO
 
 import main as main_mod
 from main import (
@@ -128,7 +129,24 @@ class TestParseArgs(unittest.TestCase):
             '--log-file', 'x', '--api-key', 'k', '--output', 'o', '--verbose',
         ])
         self.assertTrue(args.verbose)
+    def test_log_flag_no_value(self):
+        args = parse_args([
+            '--log-file', 'x', '--api-key', 'k', '--output', 'o', '--log',
+        ])
+        self.assertEqual(args.log, AUTO)
 
+    def test_log_with_path(self):
+        args = parse_args([
+            '--log-file', 'x', '--api-key', 'k', '--output', 'o',
+            '--log', '/tmp/mylog.log',
+        ])
+        self.assertEqual(args.log, '/tmp/mylog.log')
+
+    def test_log_absent(self):
+        args = parse_args([
+            '--log-file', 'x', '--api-key', 'k', '--output', 'o',
+        ])
+        self.assertIsNone(args.log)
 
 # --- _require ------------------------------------------------------------
 
@@ -504,13 +522,14 @@ class TestMain(unittest.TestCase):
 
     def test_verbose_sets_debug(self):
         with patch('main.run_cli', return_value=0), \
-             patch('main.configure_logging') as mock_log, \
-             redirect_stderr(io.StringIO()):
-            main([
-                '--log-file', 'x', '--api-key', 'k', '--output', 'o',
-                '--verbose',
-            ])
-        mock_log.assert_called_once_with(True)
+            patch('main.setup_logging') as mock_log, \
+            redirect_stderr(io.StringIO()):
+            main(['--log-file', 'x', '--api-key', 'k', '--output', 'o', '--verbose'])
+        mock_log.assert_called_once()
+        self.assertTrue(
+            mock_log.call_args.kwargs.get('verbose')
+            or mock_log.call_args.args[0]
+        )
 
 
 if __name__ == '__main__':
