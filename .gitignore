@@ -7,3 +7,7 @@ data/local_store.json.lock
 data/system_hashes.txt
 output/*
 !output/.gitkeep
+logs/*
+!logs/.gitkeep
+output/*
+!output/.gitkeep
