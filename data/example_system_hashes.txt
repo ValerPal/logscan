@@ -1,0 +1,14 @@
+# SHA256 хэши ключевых системных утилит
+# Формат: <sha256> <app_name> [<notes>...]
+# Файл — источник истины: при загрузке таблица system_hashes заменяется целиком.
+
+# coreutils (SUSE)
+0489981c8b5d3f4a54aa09c329f605cf5a624758d200982d14a3f91ebb1369d6  ls        coreutils
+ce4aaa31d9c7784fea93e675ad44a01e64d891961b49e4fe0da687afe3c1763e  cat       coreutils
+033eed24b11a9b32537f11a342e38732698d8e7c81dfce34f183e22adaecce59  grep      coreutils
+
+# shell (Fedora)
+2e826361f8b45d1687fc6b8ddb2cc8c1e5970f526e02ce90bdb61e8c2503afd9  bash      shell
+
+# crypto (Syft SBOM)
+745dee49d677d31c933b30680c2cc1b866838a2698be022a3880245268124cbc  openssl   crypto
